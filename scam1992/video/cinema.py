@@ -23,6 +23,7 @@ def F(kind, size):
 
 def txt(s, kind, size, col=CREAM, track=0, glow=None, shadow=True):
     f = F(kind, size)
+    if track and not s.isascii(): track = 0
     if track:                                                # letter-spaced Latin titles
         ws = [f.getlength(c) for c in s]; w = int(sum(ws) + track * (len(s) - 1)) + 40
     else: w = int(f.getlength(s)) + 40
@@ -68,6 +69,41 @@ def kinetic(img, s, t, at, cx, cy, size=110, col=CREAM, kind='b', glow=None, ris
         if k > 0:
             im = txt(w, kind, size, col, glow=glow); put(img, im, x + ww / 2 - 10, cy + (1 - k) * rise, k)
         x += ww
+
+def reveal_text(s, dt, size=54, col=CREAM):
+    im = txt(s, 'b', size, col, shadow=False); k = min(1.0, dt / max(0.5, len(s) * 0.035))
+    w = im.width; ramp = np.clip((k * (w + 40) - np.arange(w, dtype=np.float32)) / 40, 0, 1)
+    im.putalpha(Image.fromarray((np.asarray(im.getchannel('A'), np.float32) * ramp[None, :]).astype(np.uint8))); return im
+
+# ------------------------------------------------------------------ captions (inside the bottom letterbox bar)
+def caption_at(gt):
+    for p in PH:
+        if p['start'] - 0.05 <= gt < p['end'] + 0.25: return p
+    return None
+
+@lru_cache(512)
+def caption_img(s):
+    f = F('m', 44); words = s.split(); rows, cur = [], ''
+    for w in words:
+        tt = (cur + ' ' + w).strip()
+        if f.getlength(tt) <= 1760 or not cur: cur = tt
+        else: rows.append(cur); cur = w
+    rows.append(cur)
+    if len(rows) > 1: f = F('m', 38)
+    lh = 46 if len(rows) > 1 else 0
+    im = Image.new('RGBA', (W, BAR), (0, 0, 0, 0)); d = ImageDraw.Draw(im)
+    y0 = BAR / 2 - lh / 2 * (len(rows) - 1)
+    for k, r in enumerate(rows[:2]):
+        d.text((W / 2, y0 + k * lh), r, font=f, fill=(245, 240, 230), anchor='mm', stroke_width=2, stroke_fill=(0, 0, 0))
+    return im
+
+def draw_caption(arr, gt):
+    p = caption_at(gt)
+    if not p: return arr
+    im = Image.fromarray(arr); cap = caption_img(p['text'])
+    a = min(1, (gt - p['start'] + 0.05) / 0.15, (p['end'] + 0.25 - gt) / 0.15)
+    if a < 1: cap = cap.copy(); cap.putalpha(cap.getchannel('A').point(lambda v: int(v * max(0, a))))
+    im.paste(cap, (0, H - BAR), cap); return np.asarray(im)
 
 # ------------------------------------------------------------------ cinematic finish
 @lru_cache(None)
@@ -346,9 +382,14 @@ def S11(t, d):       # ₹4,000 crore + title card
     return img
 
 SCENES = {1: S1, 2: S2, 3: S3, 4: S4, 5: S5, 6: S6, 7: S7, 8: S8, 9: S9, 10: S10, 11: S11}
-CUT = {3, 5, 6, 9}                                          # hard cuts (thriller rhythm); others crossfade
+CUT = {3, 5, 6, 9}
+def _load_plan():
+    import scenes2
+    for k, fn in scenes2.P.items(): SCENES[k] = (lambda fn_, k_: (lambda t, d: fn_(t, d, k_)))(fn, k)
+    CUT.update(scenes2.CUTS)                                          # hard cuts (thriller rhythm); others crossfade
 
 def frame(i, t):
+    if len(SCENES) < 12: _load_plan()
     sc = SC[i]; d = sc['end'] - sc['start']
     fn = SCENES.get(i + 1)
     img = fn(t, d) if fn else Image.new('RGBA', (W, H), (0, 0, 0, 255))
@@ -368,23 +409,24 @@ def render_scene(i):
         if i == 0: img.alpha_composite(Image.new('RGBA', (W, H), (0, 0, 0, int(255 * (1 - ease(t / 1.2))))))
         a = np.asarray(img.convert('RGB'), np.float32)
         if prev is not None and t < 0.4: k = ease(t / 0.4); a = prev * (1 - k) + a * k
-        p.stdin.write(finish(Image.fromarray(a.astype(np.uint8)), sc['start'] + t, int((sc['start'] + t) * FPS)).tobytes())
+        p.stdin.write(draw_caption(finish(Image.fromarray(a.astype(np.uint8)), sc['start'] + t, int((sc['start'] + t) * FPS)), sc['start'] + t).tobytes())
     p.stdin.close(); p.wait(); print('scene', i + 1, flush=True); return path
 
 def sfx_track(n, total, sr=48000):
     out = np.zeros(int(total * sr) + sr, np.float32); r = np.random.default_rng(1)
     def add(at, s):
         k = int(at * sr); e = min(len(out), k + len(s)); out[k:e] += s[:e - k]
-    def whoosh(d=0.9):
+    def whoosh(d=0.6):
         m = int(d * sr); t = np.arange(m) / sr; s = r.normal(0, 1, m).astype(np.float32)
-        s = np.convolve(s, np.ones(40) / 40, 'same') * np.sin(np.pi * t / d) ** 2; return s * 0.25
+        s = np.convolve(s, np.ones(60) / 60, 'same') * np.sin(np.pi * t / d) ** 2; return s * 0.07
     def boom(d=2.4):
         m = int(d * sr); t = np.arange(m) / sr; return (np.sin(2 * np.pi * (38 + 40 * np.exp(-t * 5)) * t) * np.exp(-t * 2.0) * 0.5).astype(np.float32)
     def bell(d=2.0):
         m = int(d * sr); t = np.arange(m) / sr; return (sum(np.sin(2 * np.pi * f * t) * a for f, a in ((880, .5), (1320, .3), (2210, .15))) * np.exp(-t * 2.5) * 0.25).astype(np.float32)
+    if len(SCENES) < 12: _load_plan()
     for i in range(n):
         st = SC[i]['start']
-        if (i + 1) in CUT: add(max(0, st - 0.35), whoosh())
+        if (i + 1) in CUT: add(max(0, st - 0.25), whoosh())
     add(SC[4]['start'] + wt(5, 'दस बजे'), bell()); add(SC[5]['start'] + 0.1, boom()); add(SC[8]['start'] + wt(9, 'हर्षद'), boom())
     add(SC[10]['start'] + wt(11, 'लगभग'), boom())
     return out
@@ -393,7 +435,7 @@ def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else 'preview'
     if mode == 'still':
         i = int(sys.argv[2]) - 1; t = float(sys.argv[3]) if len(sys.argv) > 3 else (SC[i]['end'] - SC[i]['start']) * 0.7
-        Image.fromarray(finish(frame(i, t), t, 0)).save(os.path.join(OUT, f'cstill_{i + 1:03d}.jpg'), quality=90); return
+        Image.fromarray(draw_caption(finish(frame(i, t), t, 0), SC[i]['start'] + t)).save(os.path.join(OUT, f'cstill_{i + 1:03d}.jpg'), quality=90); return
     lim = float(sys.argv[2]) if mode == 'preview' and len(sys.argv) > 2 else 1e9
     n = len([s for s in SC if s['start'] < lim]) if mode == 'preview' else len(SC)
     with Pool(4) as pool: paths = pool.map(render_scene, range(n), chunksize=1)
